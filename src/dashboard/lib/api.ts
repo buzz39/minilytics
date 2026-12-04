@@ -32,6 +32,8 @@ export interface Site {
   dodo_webhook_secret: string | null;
   dodo_product_ids?: string | null;
   stripe_webhook_secret?: string | null;
+  polar_webhook_secret?: string | null;
+  polar_product_ids?: string | null;
   razorpay_webhook_secret?: string | null;
   razorpay_filter_ids?: string | null;
   created_at: number;
@@ -67,7 +69,36 @@ export interface Overview {
   current: Kpis;
   previous: Kpis;
   online: number;
-  series: { bucket: string; visitors: number; pageviews: number; revenue: number; payments: number }[];
+  series: SeriesPoint[];
+}
+
+export interface ChartCustomer {
+  id: string;
+  visitor: string | null;
+  name: string | null;
+  amount: number;
+}
+
+export interface ChartNote {
+  id: string;
+  ts: number;
+  text: string;
+  icon: string | null;
+  url: string | null;
+}
+
+export interface SeriesPoint {
+  bucket: string;
+  visitors: number;
+  pageviews: number;
+  revenue: number;
+  payments: number;
+  customers: ChartCustomer[];
+  customerCount: number;
+  notes: ChartNote[];
+  /** Only with ?compare=1: the matching bucket of the previous period. */
+  prevBucket?: string | null;
+  prevVisitors?: number | null;
 }
 
 export interface BreakdownRow {

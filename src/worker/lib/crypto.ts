@@ -39,22 +39,23 @@ export async function verifyStandardWebhook(
   headers: { id: string | null; timestamp: string | null; signature: string | null },
   body: string,
   now = Date.now(),
+  legacySecret = false,
 ): Promise<boolean> {
   const { id, timestamp, signature } = headers;
   if (!id || !timestamp || !signature) return false;
   const ts = Number(timestamp);
-  if (!Number.isFinite(ts) || Math.abs(now / 1000 - ts) > 5 * 60) return false;
+  if (!/^\d+$/.test(timestamp) || Math.abs(now / 1000 - ts) > 5 * 60) return false;
   let key: Uint8Array<ArrayBuffer>;
   try {
-    key = b64ToBytes(secret.startsWith('whsec_') ? secret.slice(6) : secret);
+    key = legacySecret ? enc.encode(secret) : b64ToBytes(secret.startsWith('whsec_') ? secret.slice(6) : secret);
   } catch {
     return false;
   }
+  if (!key.length) return false;
   const expected = bytesToB64(await hmac(key, `${id}.${timestamp}.${body}`));
   return signature
-    .split(' ')
-    .map((s) => s.split(',')[1] ?? '')
-    .some((sig) => safeEqual(sig, expected));
+    .split(/\s+/)
+    .some((sig) => sig.startsWith('v1,') && safeEqual(sig.slice(3), expected));
 }
 
 /**
@@ -86,17 +87,37 @@ export async function verifyToken(secret: string, token: string | undefined): Pr
   return safeEqual(expected, token) ? value : null;
 }
 
-export function passwordsMatch(a: string, b: string): boolean {
-  return safeEqual(a, b);
+/** SHA-256 as lowercase hex (API tokens are stored only as this hash). */
+export async function sha256Hex(value: string): Promise<string> {
+  const d = await crypto.subtle.digest('SHA-256', enc.encode(value));
+  return Array.from(new Uint8Array(d), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** SHA-256 as unpadded base64url, the PKCE S256 code challenge of a verifier. */
+export async function pkceChallenge(verifier: string): Promise<string> {
+  const d = await crypto.subtle.digest('SHA-256', enc.encode(verifier));
+  return bytesToB64(d).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+export { safeEqual };
+
+/** Constant-time regardless of input length: `safeEqual` alone would return early on a length
+ * mismatch, which leaks the stored password's length through response timing. */
+export async function passwordsMatch(a: string, b: string): Promise<boolean> {
+  const [da, db] = await Promise.all([
+    crypto.subtle.digest('SHA-256', enc.encode(a)),
+    crypto.subtle.digest('SHA-256', enc.encode(b)),
+  ]);
+  return safeEqual(bytesToB64(da), bytesToB64(db));
 }
 
 /**
  * Verify a Razorpay webhook: `X-Razorpay-Signature` is the hex HMAC-SHA256 of the raw body, keyed with the
- * webhook secret typed in Razorpay → Settings → Webhooks.
+ * webhook secret typed in Razorpay → Account & Settings → Webhooks.
  */
 export async function verifyRazorpaySignature(secret: string, signature: string | null, body: string): Promise<boolean> {
   if (!secret || !signature) return false;
-  const mac = await hmac(enc.encode(secret), body);
-  const expected = Array.from(new Uint8Array(mac), (b) => b.toString(16).padStart(2, '0')).join('');
+  const mac = new Uint8Array(await hmac(enc.encode(secret), body));
+  const expected = Array.from(mac, (b) => b.toString(16).padStart(2, '0')).join('');
   return safeEqual(signature.trim().toLowerCase(), expected);
 }

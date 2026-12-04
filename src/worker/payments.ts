@@ -2,10 +2,11 @@ import type { Context } from 'hono';
 import { getSite, type AppEnv, type Site } from './env';
 import { verifyStandardWebhook, verifyStripeWebhook } from './lib/crypto';
 import { currencyDecimals } from '../shared/currency';
+import { convertForeignPayments, toSiteMoney } from './fx';
 
 export { currencyDecimals };
 
-export interface PaymentInput {
+interface PaymentInput {
   id: string;
   provider: string;
   ts: number;
@@ -21,20 +22,22 @@ export interface PaymentInput {
   checkoutId?: string | null;
   productId?: string | null;
   renewal?: boolean;
+  settled?: boolean;
 }
 
 export type MatchedBy = 'metadata' | 'return_page' | 'customer' | 'email' | 'timing';
 
 /** The visit that gets the credit: the visitor's last visit that came from somewhere (last non-direct touch). */
-export function creditedSessionSql() {
-  return `SELECT id FROM sessions WHERE site_id = ? AND visitor_id = ? AND started_at <= ?
+export function creditedSessionSql(site = '?', visitor = '?', before = '?') {
+  return `SELECT id FROM sessions WHERE site_id = ${site} AND visitor_id = ${visitor} AND started_at <= ${before}
           ORDER BY (channel != 'Direct') DESC, started_at DESC LIMIT 1`;
 }
 
 /**
  * Work out which visitor paid and which visit gets the credit, trying the most reliable signal first:
  *  1. metadata   ml_visitor_id passed to the checkout
- *  2. return_page  the visitor landed on your return URL with ?payment_id= (Dodo) or ?session_id= (Stripe)
+ *  2. return_page  the visitor landed on your return URL with ?payment_id= (Dodo), ?session_id= (Stripe)
+ *                   or ?razorpay_payment_id= (Razorpay)
  *  3. customer   the same customer paid before (renewals)
  *  4. email      the email matches a visitor you identify()'d
  *  5. timing     exactly one visitor clicked a Dodo/Stripe/Razorpay checkout link (or a checkout goal) shortly before the payment
@@ -77,7 +80,7 @@ async function attribute(db: D1Database, site: Site, p: PaymentInput) {
     if (v) [visitorId, matchedBy] = [v.id, 'email'];
   }
   let reason: string | null = null;
-  if (!visitorId && p.kind === 'payment' && !renewal) {
+  if (!visitorId && p.kind === 'payment' && !renewal && p.provider !== 'polar') {
     const t = await matchByTiming(db, site, p);
     if (t.visitorId) [visitorId, matchedBy] = [t.visitorId, 'timing'];
     reason = t.reason;
@@ -95,7 +98,7 @@ const TIMING_WINDOW_MS = 3 * 3_600_000;
 const MIN = 60_000;
 
 /**
- * Last resort when nothing identifies the buyer: look at who clicked a Dodo/Stripe checkout link (or a checkout goal)
+ * Last resort when nothing identifies the buyer: look at who clicked a Dodo/Stripe/Razorpay checkout link (or a checkout goal)
  * in the 3 hours before the payment. The strongest sign is coming back to the site right after paying
  * (Dodo and Stripe redirect buyers to your return page); people who clicked Buy and gave up don't.
  * Only ever picks a visitor when the evidence points to exactly one person.
@@ -143,17 +146,22 @@ async function matchByTiming(db: D1Database, site: Site, p: PaymentInput): Promi
   };
 }
 
-export async function recordPayment(db: D1Database, site: Site, p: PaymentInput) {
+export async function recordPayment(db: D1Database, site: Site, p: PaymentInput, ...related: D1PreparedStatement[]) {
   const { visitorId, sessionId, renewal, matchedBy } = await attribute(db, site, p);
+  // Totals add up amounts, so every payment is stored in the site's currency (the original is kept alongside).
+  const money = await toSiteMoney(db, site, p.amount, p.currency, p.ts);
   // Seen before (a retry, or Stripe's invoice.paid arriving before checkout.session.completed): fill in what
   // was missing, and let checkout metadata win over a weaker match.
   const better = `(payments.visitor_id IS NULL OR excluded.matched_by = 'metadata')`;
+  const settlement = p.settled ? `ts = excluded.ts, amount = excluded.amount, currency = excluded.currency,
+           original_amount = excluded.original_amount, original_currency = excluded.original_currency,` : '';
   const stmts = [
     db
       .prepare(
-        `INSERT INTO payments (id, site_id, provider, ts, amount, kind, currency, visitor_id, session_id, customer_id, email, name, renewal, matched_by, subscription_id, checkout_id, product_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO payments (id, site_id, provider, ts, amount, kind, currency, visitor_id, session_id, customer_id, email, name, renewal, matched_by, subscription_id, checkout_id, product_id, original_amount, original_currency)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (id) DO UPDATE SET
+           ${settlement}
            visitor_id = CASE WHEN ${better} THEN COALESCE(excluded.visitor_id, payments.visitor_id) ELSE payments.visitor_id END,
            session_id = CASE WHEN ${better} THEN COALESCE(excluded.session_id, payments.session_id) ELSE payments.session_id END,
            matched_by = CASE WHEN ${better} THEN COALESCE(excluded.matched_by, payments.matched_by) ELSE payments.matched_by END,
@@ -165,9 +173,9 @@ export async function recordPayment(db: D1Database, site: Site, p: PaymentInput)
         site.id,
         p.provider,
         p.ts,
-        p.amount,
+        money.amount,
         p.kind,
-        p.currency.toUpperCase(),
+        money.currency,
         visitorId,
         sessionId,
         p.customerId ?? null,
@@ -178,27 +186,53 @@ export async function recordPayment(db: D1Database, site: Site, p: PaymentInput)
         p.subscriptionId ?? null,
         p.checkoutId ?? null,
         p.productId ?? null,
+        money.originalAmount,
+        money.originalCurrency,
       ),
   ];
   // A payment tells us who an anonymous visitor really is.
   if (visitorId && p.kind === 'payment' && (p.email || p.name)) {
     stmts.push(
-      db.prepare('INSERT OR IGNORE INTO visitors (site_id, id, first_seen) VALUES (?, ?, ?)').bind(site.id, visitorId, p.ts),
+      db.prepare('INSERT OR IGNORE INTO visitors (site_id, id, first_seen) SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM payments WHERE id = ? AND site_id = ?)')
+        .bind(site.id, visitorId, p.ts, p.id, site.id),
       db
-        .prepare('UPDATE visitors SET email = COALESCE(email, ?), name = COALESCE(name, ?) WHERE site_id = ? AND id = ?')
-        .bind(p.email ?? null, p.name ?? null, site.id, visitorId),
+        .prepare(`UPDATE visitors SET email = COALESCE(email, ?), name = COALESCE(name, ?) WHERE site_id = ? AND id = ?
+                  AND EXISTS (SELECT 1 FROM payments WHERE id = ? AND site_id = ?)`)
+        .bind(p.email ?? null, p.name ?? null, site.id, visitorId, p.id, site.id),
     );
   }
-  await db.batch(stmts);
+  await db.batch(stmts.concat(related));
   return { visitorId, sessionId };
+}
+
+export type OriginalPayment = { amount: number; currency: string; original_amount: number | null; original_currency: string | null };
+
+/**
+ * A refund in the site's currency. A refund in the same currency as its payment uses the payment's rate,
+ * so refunding a converted payment in full nets to exactly zero. With no refund amount, the whole payment.
+ */
+export async function refundMoney(db: D1Database, site: Site, original: OriginalPayment, amount: number, currency: string | null, ts: number) {
+  const cur = (currency ?? original.original_currency ?? original.currency).toUpperCase();
+  if (!amount) return { amount: original.amount, currency: original.currency, originalAmount: original.original_amount, originalCurrency: original.original_currency };
+  if (original.original_currency && original.original_amount && cur === original.original_currency) {
+    return {
+      amount: Math.round((original.amount * amount) / original.original_amount),
+      currency: original.currency,
+      originalAmount: amount,
+      originalCurrency: cur,
+    };
+  }
+  return toSiteMoney(db, site, amount, cur, ts);
 }
 
 /** Try again to link payments that have no visitor yet (e.g. ones recorded before a fallback existed). */
 export async function rematchPayments(db: D1Database, site: Site) {
+  await convertForeignPayments(db, site);
   const rows = await db
     .prepare("SELECT * FROM payments WHERE site_id = ? AND kind = 'payment' AND visitor_id IS NULL ORDER BY ts LIMIT 500")
     .bind(site.id)
-    .all<{ id: string; ts: number; amount: number; currency: string; customer_id: string | null; email: string | null; name: string | null; provider: string; subscription_id: string | null }>();
+    .all<{ id: string; ts: number; amount: number; currency: string; customer_id: string | null; email: string | null;
+      name: string | null; provider: string; subscription_id: string | null; checkout_id: string | null; renewal: number }>();
   let matched = 0;
   const details: { id: string; name: string | null; matched: boolean; reason: string | null }[] = [];
   for (const r of rows.results) {
@@ -213,11 +247,13 @@ export async function rematchPayments(db: D1Database, site: Site) {
       email: r.email,
       name: r.name,
       subscriptionId: r.subscription_id,
+      checkoutId: r.checkout_id,
+      renewal: !!r.renewal,
     });
     details.push({ id: r.id, name: r.name, matched: !!a.visitorId, reason: a.reason });
     if (!a.visitorId) continue;
     matched++;
-    await db.batch([
+    const statements = [
       db
         .prepare('UPDATE payments SET visitor_id = ?, session_id = ?, matched_by = ?, renewal = ? WHERE site_id = ? AND id = ?')
         .bind(a.visitorId, a.sessionId, a.matchedBy, a.renewal ? 1 : 0, site.id, r.id),
@@ -225,7 +261,13 @@ export async function rematchPayments(db: D1Database, site: Site) {
       db
         .prepare('UPDATE visitors SET email = COALESCE(email, ?), name = COALESCE(name, ?) WHERE site_id = ? AND id = ?')
         .bind(r.email, r.name, site.id, a.visitorId),
-    ]);
+    ];
+    if (r.provider === 'polar') {
+      statements.push(db.prepare(`UPDATE payments SET visitor_id = ?, session_id = ?, matched_by = ? WHERE site_id = ?
+        AND id IN (SELECT order_id || ':refund:' || amount FROM polar_refunds WHERE order_id = ?)`)
+        .bind(a.visitorId, a.sessionId, a.matchedBy, site.id, r.id));
+    }
+    await db.batch(statements);
   }
   return { checked: rows.results.length, matched, details };
 }
@@ -375,33 +417,66 @@ export async function handleDodoWebhook(c: Context<AppEnv>) {
   } else if (event.type === 'refund.succeeded') {
     const original = await c.env.DB.prepare('SELECT * FROM payments WHERE id = ? AND site_id = ?')
       .bind(String(data.payment_id), site.id)
-      .first<{ visitor_id: string | null; session_id: string | null; currency: string; amount: number }>();
+      .first<{ visitor_id: string | null; session_id: string | null } & OriginalPayment>();
     // A refund of a payment this site never recorded (another product, or before tracking) isn't this site's.
     if (!original) {
       await c.env.DB.prepare('DELETE FROM pending_payments WHERE site_id = ? AND payment_id = ?').bind(site.id, String(data.payment_id)).run();
       return c.json({ ok: true, ignored: 'unknown payment' });
     }
-    const amount = Number(data.amount) || original.amount || 0;
+    const m = await refundMoney(c.env.DB, site, original, Math.abs(Number(data.amount) || 0), str(data.currency), ts);
     await c.env.DB.prepare(
-      `INSERT OR IGNORE INTO payments (id, site_id, provider, ts, amount, kind, currency, visitor_id, session_id, customer_id, email, name)
-       VALUES (?, ?, 'dodo', ?, ?, 'refund', ?, ?, ?, ?, ?, ?)`,
+      `INSERT OR IGNORE INTO payments (id, site_id, provider, ts, amount, kind, currency, visitor_id, session_id, customer_id, email, name, original_amount, original_currency)
+       VALUES (?, ?, 'dodo', ?, ?, 'refund', ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
       .bind(
         String(data.refund_id ?? `refund_${data.payment_id}`),
         site.id,
         ts,
-        -Math.abs(amount),
-        String(data.currency ?? original.currency ?? site.currency).toUpperCase(),
+        -Math.abs(m.amount),
+        m.currency,
         original.visitor_id ?? null,
         original.session_id ?? null,
         str(customer.customer_id),
         str(customer.email)?.toLowerCase() ?? null,
         str(customer.name),
+        m.originalAmount == null ? null : -Math.abs(m.originalAmount),
+        m.originalCurrency,
       )
       .run();
   }
   // Every other event type is acknowledged so Dodo doesn't retry it.
   return c.json({ ok: true });
+}
+
+/**
+ * One Stripe (or Razorpay) account can feed several sites, and each sends every event to every endpoint. Without this,
+ * a payment lands on whichever site's webhook happens to arrive first. A payment is another site's when its
+ * checkout is tagged for that site (metadata ml_site_id), when the buyer's visitor id was only ever seen on
+ * other sites, or (renewals, which carry no visitor) when the customer has only ever paid on other sites.
+ * With no evidence either way it's recorded, as before.
+ */
+export async function stripePaymentIsElsewhere(
+  db: D1Database,
+  site: Site,
+  p: { taggedSite?: string | null; visitorId?: string | null; customerId?: string | null },
+  provider: 'stripe' | 'razorpay' = 'stripe',
+): Promise<boolean> {
+  if (p.taggedSite) return p.taggedSite !== site.id;
+  if (p.visitorId) {
+    const r = await db.prepare('SELECT site_id FROM visitors WHERE id = ? LIMIT 20').bind(p.visitorId).all<{ site_id: string }>();
+    const sites = r.results.map((x) => x.site_id);
+    if (sites.length) return !sites.includes(site.id);
+  }
+  if (p.customerId) {
+    const r = await db
+      // provider is one of two fixed names, never request data.
+      .prepare(`SELECT DISTINCT site_id FROM payments WHERE provider = '${provider}' AND customer_id = ? LIMIT 20`)
+      .bind(p.customerId)
+      .all<{ site_id: string }>();
+    const sites = r.results.map((x) => x.site_id);
+    if (sites.length) return !sites.includes(site.id);
+  }
+  return false;
 }
 
 /** Stripe webhook: POST /api/webhooks/stripe/:siteId */
@@ -425,6 +500,13 @@ export async function handleStripeWebhook(c: Context<AppEnv>) {
     if (o.payment_status !== 'paid') return c.json({ ok: true, ignored: 'not paid yet' });
     // Payment links can't carry metadata, so the script puts the visitor in client_reference_id: ml_<vid>__<sid>.
     const ref = /^ml_([\w-]+?)__([\w-]+)$/.exec(o.client_reference_id ?? '');
+    const visitorId = pickMeta(o.metadata, ['ml_visitor_id', 'visitor_id']) ?? ref?.[1];
+    const elsewhere = await stripePaymentIsElsewhere(c.env.DB, site, {
+      taggedSite: pickMeta(o.metadata, ['ml_site_id']),
+      visitorId,
+      customerId: str(o.customer),
+    });
+    if (elsewhere) return c.json({ ok: true, ignored: 'not this site\'s payment' });
     await recordPayment(c.env.DB, site, {
       // A subscription's first invoice also arrives as invoice.paid; the same id makes them one payment.
       id: (o.mode === 'subscription' ? str(o.invoice) : str(o.payment_intent)) ?? String(o.id),
@@ -433,7 +515,7 @@ export async function handleStripeWebhook(c: Context<AppEnv>) {
       amount: Number(o.amount_total) || 0,
       kind: 'payment',
       currency: String(o.currency ?? site.currency),
-      visitorId: pickMeta(o.metadata, ['ml_visitor_id', 'visitor_id']) ?? ref?.[1],
+      visitorId,
       sessionId: pickMeta(o.metadata, ['ml_session_id', 'session_id']) ?? ref?.[2],
       customerId: str(o.customer),
       email: str(o.customer_details?.email)?.toLowerCase() ?? null,
@@ -446,6 +528,13 @@ export async function handleStripeWebhook(c: Context<AppEnv>) {
     if (!String(o.billing_reason).startsWith('subscription') || !(Number(o.amount_paid) > 0)) {
       return c.json({ ok: true, ignored: 'not a subscription payment' });
     }
+    const meta = { ...(o.parent?.subscription_details?.metadata as object), ...(o.subscription_details?.metadata as object), ...(o.metadata as object) };
+    // The visitor can ride on the subscription's metadata (subscription_data.metadata at checkout): after a free
+    // trial, the checkout itself had nothing to pay and was skipped, so this first invoice is where it's credited.
+    const visitorId = pickMeta(meta, ['ml_visitor_id', 'visitor_id']);
+    if (await stripePaymentIsElsewhere(c.env.DB, site, { taggedSite: pickMeta(meta, ['ml_site_id']), visitorId, customerId: str(o.customer) })) {
+      return c.json({ ok: true, ignored: 'not this site\'s payment' });
+    }
     await recordPayment(c.env.DB, site, {
       id: String(o.id),
       provider: 'stripe',
@@ -453,6 +542,8 @@ export async function handleStripeWebhook(c: Context<AppEnv>) {
       amount: Number(o.amount_paid),
       kind: 'payment',
       currency: String(o.currency ?? site.currency),
+      visitorId,
+      sessionId: pickMeta(meta, ['ml_session_id', 'session_id']),
       customerId: str(o.customer),
       email: str(o.customer_email)?.toLowerCase() ?? null,
       name: str(o.customer_name),
@@ -463,28 +554,31 @@ export async function handleStripeWebhook(c: Context<AppEnv>) {
     const original =
       (await c.env.DB.prepare('SELECT * FROM payments WHERE site_id = ? AND id IN (?, ?)')
         .bind(site.id, str(o.payment_intent) ?? '', str(o.invoice) ?? '')
-        .first<{ id: string; visitor_id: string | null; session_id: string | null }>()) ??
+        .first<{ id: string; visitor_id: string | null; session_id: string | null } & OriginalPayment>()) ??
       // Newer API versions don't link a charge to its invoice; fall back to the customer's latest payment.
       (await c.env.DB.prepare("SELECT * FROM payments WHERE site_id = ? AND customer_id = ? AND kind = 'payment' ORDER BY ts DESC LIMIT 1")
         .bind(site.id, str(o.customer) ?? '')
-        .first<{ id: string; visitor_id: string | null; session_id: string | null }>());
+        .first<{ id: string; visitor_id: string | null; session_id: string | null } & OriginalPayment>());
     if (!original) return c.json({ ok: true, ignored: 'unknown payment' });
+    const m = await refundMoney(c.env.DB, site, original, Math.abs(Number(o.amount_refunded) || 0), str(o.currency), Date.now());
     // amount_refunded is the running total, so a second partial refund replaces the row.
     await c.env.DB.prepare(
-      `INSERT OR REPLACE INTO payments (id, site_id, provider, ts, amount, kind, currency, visitor_id, session_id, customer_id, email, name)
-       VALUES (?, ?, 'stripe', ?, ?, 'refund', ?, ?, ?, ?, ?, ?)`,
+      `INSERT OR REPLACE INTO payments (id, site_id, provider, ts, amount, kind, currency, visitor_id, session_id, customer_id, email, name, original_amount, original_currency)
+       VALUES (?, ?, 'stripe', ?, ?, 'refund', ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
       .bind(
         `${o.id}:refund`,
         site.id,
         Date.now(),
-        -Math.abs(Number(o.amount_refunded) || 0),
-        String(o.currency ?? site.currency).toUpperCase(),
+        -Math.abs(m.amount),
+        m.currency,
         original.visitor_id,
         original.session_id,
         str(o.customer),
         str(o.billing_details?.email)?.toLowerCase() ?? null,
         str(o.billing_details?.name),
+        m.originalAmount == null ? null : -Math.abs(m.originalAmount),
+        m.originalCurrency,
       )
       .run();
   }

@@ -4,6 +4,13 @@ Revenue-first web analytics for your own websites, inspired by DataFast. It show
 tweet, article, Google page or AI assistant), what they did, and **which source made you money**. It runs on
 Cloudflare's free plan.
 
+Built by [Surendra Pandar](https://x.com/surendra_pandar). Say hi, share what you build with it, or follow along as it grows:
+
+<p>
+  <a href="https://x.com/surendra_pandar"><img src="https://img.shields.io/badge/Follow-%40surendra__pandar-000000?style=flat&logo=x&logoColor=white" alt="Follow @surendra_pandar on X"></a>
+  <a href="https://www.linkedin.com/in/surendra-pandar/"><img src="https://img.shields.io/badge/Connect-LinkedIn-0A66C2?style=flat&logo=linkedin&logoColor=white" alt="Connect on LinkedIn"></a>
+</p>
+
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/buzz39/minilytics)
 
 ![Dashboard](docs/dashboard.png)
@@ -63,7 +70,9 @@ Cloudflare's free plan.
 - **Live globe** (press `M`): every visitor on your site right now, on a 3D globe or 2D map, with a live feed of page views, goals and payments, optional sounds, light/dark map and fullscreen. Map tiles from [OpenFreeMap](https://openfreemap.org), free with no API key
 - Anonymous visitors get friendly, stable names like "brown fox"
 - Click any row to filter the whole dashboard (for example "only visitors from the launch tweet")
+- **Import from DataFast / Plausible**: upload historical exports (.zip or .csv) from the web dashboard or CLI
 - Multiple websites, one login
+- **Ask your AI**: connect Claude, ChatGPT or Cursor over MCP and ask "which tweets made me money this month?" ([how](#use-it-from-ai-assistants-mcp))
 
 ## Deploy for free (one click)
 
@@ -158,6 +167,7 @@ The Terms, Privacy and Refund pages (`/terms`, `/privacy`, `/refund`) are plain-
 - **Ignore your own visits:** open `https://yoursite.com/?ml_ignore=true` once per browser
 - **Single-page apps** (Next.js, React Router…) are handled automatically
 - **Subdomains:** `app.yoursite.com` and `yoursite.com` share the same visitor, because the cookie is set on the root domain
+- **No cookies at all:** add `data-cookieless` (see [Cookieless mode](#cookieless-mode))
 
 ### Tracking a specific tweet / article
 
@@ -171,6 +181,28 @@ https://yoursite.com/?ref=launch-tweet            (short version)
 
 For SEO, Google never shares the search keyword, but **Entry page** with the **Google** referrer tells you which
 article people found you through.
+
+### Cookieless mode
+
+Add `data-cookieless` to store nothing in the visitor's browser (no cookie, no local storage), for sites that can't
+set cookies without asking for consent first (e.g. in the EU):
+
+```html
+<script defer data-website-id="SITE_ID" data-cookieless src="https://YOUR-MINILYTICS-HOST/js/script.js"></script>
+```
+
+The server then identifies a visitor by a hash of a random daily salt, the site, the IP and the user agent. The salt
+is deleted when its UTC day ends, so a hash can't be traced back to an IP, and the raw IP is never stored. A visit
+still ends after 30 minutes of inactivity. What changes:
+
+- **A visitor is new every day.** Visitor counts over several days add up the daily uniques, and journeys spread
+  over several days aren't linked (subscription renewals still go to the first payment's visitor).
+- **Checkouts must be tagged on the day of the visit.** There is no cookie to read on your server: send
+  `window.minilytics.attribution()` from the browser with the checkout or sign-up request and put it in the
+  checkout metadata (Stripe: also in `subscription_data.metadata`, so the first invoice after a free trial is
+  credited too). Payment links are tagged automatically, as in the default mode.
+- **A proxied script must forward the visitor's IP**, or every visitor looks the same (Vercel rewrites do).
+- **Subdomains** count as your own site for outbound links only when you set `data-domain="yoursite.com"`.
 
 ## Revenue attribution
 
@@ -219,37 +251,45 @@ clicked (unless you already set your own). Set the link's confirmation page to r
 
 Subscription renewals (`invoice.paid`) are credited to the visitor who first subscribed. Refunds are subtracted.
 
+One Stripe account selling for several of your sites? Point each site's webhook at Stripe as usual: a payment is
+skipped by sites it clearly isn't for (the buyer was only seen on another site, or a renewal from a customer who only
+paid on another site). To make it explicit, add `ml_site_id: '<SITE_ID>'` to the checkout's `metadata`.
+
+### Polar
+
+1. Open **Settings & install → Connect payments → Polar** in Minilytics. If your Polar organization sells for multiple sites, save the product IDs for each site before connecting its webhook.
+2. In Polar **Settings → Webhooks**, add `https://YOUR-HOST/api/webhooks/polar/SITE_ID` with the **Raw** format and API version `2026-10`. Subscribe to `order.paid` and `order.refunded`, then save the endpoint's signing secret in Minilytics.
+3. On pages with the tracker, Polar Checkout Links carry the visitor and session in `reference_id` when that parameter is available. When creating a Checkout Session in your backend, merge `ml_visitor_id` and `ml_session_id` into its metadata from the `ml_vid` and `ml_sid` cookies. For either checkout type, set the success URL to a tracked page such as `https://yoursite.com/thanks?checkout_id={CHECKOUT_ID}`.
+
+Polar revenue includes paid orders after discounts and before tax, with full and partial refunds subtracted. Orders without a visitor match still contribute to site revenue.
+
+To backfill earlier payments, open **Import past Polar orders** in the same panel and enter a Polar organization access token with `orders:read`. Use a dedicated test site for Sandbox data. Imports merge orders already received by webhook. For historical orders, the import uses the order's creation date for the sale and its last-modified date for any cumulative refund without a matching webhook.
+
 ### Razorpay
 
-1. In Razorpay → Account & Settings → Webhooks, add `https://YOUR-HOST/api/webhooks/razorpay/SITE_ID`, type a secret,
-   and select `payment.captured`, `order.paid`, `payment_link.paid`, `subscription.charged` and `refund.processed`.
-   Paste the same secret into the site settings. Set the site's currency to INR (Razorpay amounts are in paise).
-2. Pass the visitor cookies as **notes** on the order, payment link or subscription (or the Checkout `notes` option):
+1. In Razorpay **Account & Settings → Webhooks**, add `https://YOUR-HOST/api/webhooks/razorpay/SITE_ID`, type a secret, and select `payment.captured`, `order.paid`, `payment_link.paid`, `subscription.charged` and `refund.processed`. Paste the same secret in **Settings & install → Connect payments → Razorpay**.
+2. Pass the visitor as **notes** on the order, payment link or subscription (or the Checkout `notes` option), from the `ml_vid` and `ml_sid` cookies:
 
 ```ts
-const jar = await cookies(); // next/headers
 await razorpay.orders.create({
   amount: 49900, currency: 'INR',
-  notes: { ml_visitor_id: jar.get('ml_vid')?.value ?? '', ml_session_id: jar.get('ml_sid')?.value ?? '', ml_site_id: 'SITE_ID' },
+  notes: { ml_visitor_id: jar.get('ml_vid')?.value ?? '', ml_session_id: jar.get('ml_sid')?.value ?? '' },
 });
 ```
 
-Notes are read from the payment, order, payment link and subscription, and one payment firing several events
-(`payment.captured` + `order.paid`) is counted once. For **payment links**, set `callback_url` to a page on your site
-with `callback_method: 'get'`: Razorpay adds `?razorpay_payment_id=…`, which links the payment even without notes.
-Clicks on `rzp.io` / `razorpay.com` links also feed the timing fallback.
+3. For payment links, set `callback_url` to a tracked page such as `https://yoursite.com/thanks` with `callback_method: 'get'`. Razorpay adds `?razorpay_payment_id=…`, which matches the payment on the return page even without notes. Clicks on `rzp.io` / `razorpay.com` links also feed the timing fallback.
 
-One Razorpay account selling several sites' products? Every webhook receives every payment, so add `ml_site_id` to the
-notes, or list the site's `plink_…` / `plan_…` ids in settings. International payments use Razorpay's settled INR
-`base_amount`; a partial refund of one is counted as a full refund.
+Notes are read from the payment, order, payment link and subscription, and one payment arriving as several events (`payment.captured` + `order.paid`) is counted once. Payments are converted to the site's currency like other providers, and each refund (including partial ones) is subtracted.
+
+One Razorpay account selling for several sites? Every webhook receives every payment. A payment is skipped by sites it clearly isn't for (the buyer was only seen on another site, or the customer only paid on another site). To make it explicit, add `ml_site_id: '<SITE_ID>'` to the notes, or list the site's payment link (`plink_…`) and plan (`plan_…`) IDs in its settings.
 
 ### How credit is given
 
 A payment goes to the paying visitor's last visit that came from a real source (last non-direct
 touch). So "clicked a tweet, came back directly 17 days later and paid" is credited to the tweet. If metadata is
-missing, Minilytics tries, in order: the return page (`?payment_id=` / `?session_id=` / `?razorpay_payment_id=`), an earlier payment by the same customer
-(renewals), an email you `identify()`'d, and finally checkout timing (used only when exactly one visitor clicked a Dodo,
-Stripe or Razorpay checkout link in the 3 hours before the payment). The Journey tab shows how each payment was matched, and **Try
+missing, Minilytics tries, in order: the return page (`?payment_id=` / `?session_id=` / `?checkout_id=`), an earlier payment by the same customer
+(renewals), an email you `identify()`'d, and finally checkout timing (used only when exactly one visitor clicked a Dodo or
+Stripe checkout link in the 3 hours before the payment). The Journey tab shows how each payment was matched, and **Try
 matching again** re-runs this for older payments.
 Refunds are subtracted from revenue.
 
@@ -262,6 +302,59 @@ curl -X POST https://YOUR-HOST/api/v1/payments -H "Authorization: Bearer ml_..."
   -d '{"transaction_id":"txn_1","amount":29.99,"currency":"USD","visitor_id":"<ml_vid cookie>","email":"jane@acme.com"}'
 ```
 
+### Payment notifications
+
+Get a push notification on your phone or computer when someone pays, with who paid and where they came from
+("💰 +$29.00 · ShipKit — Jane · via X (launch)"). In site Settings → **Notifications**, click **Turn on for this
+device**. On iPhone and iPad, first add Minilytics to the Home Screen (Share → Add to Home Screen, iOS 16.4+) and turn
+it on from the installed app.
+
+Each device chooses new payments, renewals and/or refunds, and can mute single sites. Standard Web Push, with nothing
+to configure: the instance creates its own keys on first use, and messages are end-to-end encrypted, so the push
+service (Apple, Google, Mozilla) can't read them. Set `SUPPORT_EMAIL` to give push services a contact for your instance.
+
+## Import from DataFast or Plausible
+
+You can import historical analytics and revenue attribution into Minilytics from DataFast or Plausible export archives (`.zip`) or individual report `.csv` files.
+
+### From the Dashboard UI
+1. Open your site's **Settings & install**.
+2. Scroll to the **Import data** section.
+3. Drag and drop your `.zip` export or `.csv` files.
+4. Inspect the summary card (visitors, pageviews, detected date range, revenue).
+5. Click **Start Import**. The dashboard will insert batches in real time with progress tracking.
+
+### From the CLI (ideal for massive histories)
+```bash
+# Local development D1 database:
+npm run import:datafast -- --site <site-id> ./datafast-export.zip
+
+# Production Cloudflare D1 database:
+npm run import:datafast -- --site <site-id> --remote ./datafast-export.zip
+```
+
+## Use it from AI assistants (MCP)
+
+Minilytics is also an [MCP](https://modelcontextprotocol.io) server, so Claude, ChatGPT, Cursor and other AI tools can read your analytics and answer questions like *"Which sources made the most money this month?"*, *"Why did revenue drop this week?"* or *"Where do visitors drop off between /pricing and checkout?"*.
+
+In the dashboard click **✦ Connect AI** for copy-paste setup for each app. The server URL is:
+
+```
+https://YOUR-HOST/mcp
+```
+
+- **Claude (web/desktop)**: Settings → Connectors → *Add custom connector* → paste the URL → *Connect* → *Allow access*.
+- **ChatGPT**: Settings → Apps & Connectors → Advanced → turn on *Developer mode* → *Create* → paste the URL, OAuth.
+- **Claude Code**: `claude mcp add --transport http minilytics https://YOUR-HOST/mcp`, then `/mcp` → *Authenticate*.
+- **Cursor**: `{"mcpServers": {"minilytics": {"url": "https://YOUR-HOST/mcp"}}}` in `~/.cursor/mcp.json`.
+- **Anything else**: create a *personal token* under Connect AI and send `Authorization: Bearer mlp_...`.
+
+Apps connect with OAuth (dynamic client registration and PKCE). You sign in to Minilytics and approve access, nothing to copy. Access is **read-only**: nothing can be changed or deleted. Every connected app and token is listed under Connect AI and can be disconnected at any time.
+
+**Tools:** `list_sites`, `get_overview` (KPIs vs previous period + chart), `get_breakdown` (by source, channel, campaign, page, country, device, goal… sortable by revenue), `get_realtime`, `list_customers` (who paid and where they came from), `list_visitors`, `get_visitor` (one person's full journey), `list_funnels`, `get_funnel` (saved or ad-hoc steps). All take the same periods and filters as the dashboard.
+
+**Cost:** it runs inside the same Worker and D1 database, with no extra services. Results are capped (100 rows max) and each token is limited to 150 calls per 5 minutes, so a chat costs a handful of requests and stays well inside the free plan.
+
 ## Accuracy notes
 
 No analytics tool is 100% accurate. These are the main gaps and how this project handles them:
@@ -269,7 +362,7 @@ No analytics tool is 100% accurate. These are the main gaps and how this project
 - **Ad blockers** block some analytics domains. Proxy the script through your own domain (Settings shows a Next.js
   rewrite). Payments are always recorded by the webhook, even when the visitor's browser blocked tracking.
 - **Safari** keeps cookies set by JavaScript for at most 7 days. A Safari visitor who returns after more than a week counts as new. The
-  email fallback above recovers most of these payments.
+  email fallback above recovers most of these payments. Cookieless mode has no such cap, but counts a visitor as new every day.
 - **Bots** are filtered by user agent and the `navigator.webdriver` flag.
 - Revenue in a different currency than the site's is converted only when Dodo gives a settlement amount in the site's currency.
 
@@ -282,10 +375,14 @@ npm run build && npm run dev:api      # http://localhost:8787
 npm run dev:web                       # optional: hot-reloading dashboard on http://localhost:5173
 
 npm run seed                          # optional: 30 days of demo data ("ShipKit" site)
+npm run seed:bots                     # optional: synthetic crawler data (run after seed)
 npm test                              # unit tests
 npm run smoke                         # end-to-end test against the running dev server
+npm run smoke:bots                    # bot collection, filtering and isolation tests
 node scripts/smoke-hosted.mjs         # hosted-mode test (see the comment at the top for how to start it)
 ```
+
+See the [bot analytics guide](docs/bot-analytics.md) for live server-side tracking setup and local testing details.
 
 ## How it's built
 
@@ -297,6 +394,8 @@ node scripts/smoke-hosted.mjs         # hosted-mode test (see the comment at the
 ## Contributing
 
 Issues and pull requests are welcome. Before opening a PR, run `npm run typecheck && npm test`.
+
+Questions, ideas or feedback? Reach me on [X (@surendra_pandar)](https://x.com/surendra_pandar) or [LinkedIn](https://www.linkedin.com/in/surendra-pandar/).
 
 ## License
 

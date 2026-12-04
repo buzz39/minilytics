@@ -4,9 +4,9 @@ import { classify } from '../src/shared/sources';
 import { parseTiers, planInfo } from '../src/worker/billing';
 import { belongsTo, normalizePath } from '../src/worker/collect';
 import type { Env } from '../src/worker/env';
-import { verifyRazorpaySignature, verifyStandardWebhook, verifyStripeWebhook } from '../src/worker/lib/crypto';
-import { parseRazorpayEvent, razorpayAccepts } from '../src/worker/razorpay';
-import { bucketLabels, resolveRange, startOfDay, tzOffset } from '../src/worker/lib/time';
+import { passwordsMatch, verifyRazorpaySignature, verifyStandardWebhook, verifyStripeWebhook } from '../src/worker/lib/crypto';
+import { parseRazorpayEvent, razorpayFilteredOut } from '../src/worker/razorpay';
+import { bucketLabels, granularitiesForSpan, resolveRange, startOfDay, tzOffset } from '../src/worker/lib/time';
 import { isBot, parseUA } from '../src/worker/lib/ua';
 
 describe('classify', () => {
@@ -86,6 +86,39 @@ describe('time ranges', () => {
     const r = resolveRange({ period: '30d', granularity: 'week' }, 'UTC', 0, now);
     for (const l of bucketLabels(r, 0)) expect(new Date(l + 'T00:00:00Z').getUTCDay()).toBe(1);
   });
+  it('limits granularities to the selected time span', () => {
+    const hour = 3_600_000;
+    const day = 24 * hour;
+    expect(granularitiesForSpan(24 * hour)).toEqual(['hour']);
+    expect(granularitiesForSpan(7 * day)).toEqual(['hour', 'day']);
+    expect(granularitiesForSpan(30 * day)).toEqual(['day', 'week']);
+  });
+  it('falls back to a sensible granularity when the query requests an invalid one', () => {
+    expect(resolveRange({ period: '24h', granularity: 'day' }, 'UTC', 0, now).granularity).toBe('hour');
+    expect(resolveRange({ period: '7d', granularity: 'week' }, 'UTC', 0, now).granularity).toBe('day');
+    expect(resolveRange({ period: '30d', granularity: 'month' }, 'UTC', 0, now).granularity).toBe('day');
+  });
+  it('last 24h includes the bucket for the current, still-open hour', () => {
+    // `now` is mid-hour (12:00 here lands exactly on the hour, so push it to :34 to force the point).
+    const mid = now + 34 * 60_000; // 23 Oct 2026 12:34 UTC
+    const r = resolveRange({ period: '24h' }, 'UTC', 0, mid);
+    const labels = bucketLabels(r, 0);
+    expect(labels.at(-1)).toBe('2026-10-23T12:00');
+  });
+  it('still excludes the next bucket when `to` lands exactly on a boundary', () => {
+    const r = resolveRange({ period: 'yesterday' }, 'UTC', 0, now);
+    const labels = bucketLabels(r, 0);
+    expect(labels).toHaveLength(24);
+    expect(labels.at(-1)).toBe('2026-10-22T23:00');
+  });
+});
+
+describe('password comparison', () => {
+  it('matches equal passwords and rejects different ones, any length', async () => {
+    expect(await passwordsMatch('correct-horse-battery', 'correct-horse-battery')).toBe(true);
+    expect(await passwordsMatch('short', 'a-lot-longer-than-that')).toBe(false);
+    expect(await passwordsMatch('', '')).toBe(true);
+  });
 });
 
 describe('Standard Webhooks (Dodo)', () => {
@@ -101,6 +134,13 @@ describe('Standard Webhooks (Dodo)', () => {
   it('rejects tampering and stale timestamps', async () => {
     expect(await verifyStandardWebhook(secret, { id: 'msg_1', timestamp: ts, signature: `v1,${sig}` }, body + ' ')).toBe(false);
     expect(await verifyStandardWebhook(secret, { id: 'msg_1', timestamp: String(Number(ts) - 3600), signature: `v1,${sig}` }, body)).toBe(false);
+  });
+  it('uses the complete Polar legacy secret and only accepts version 1 signatures', async () => {
+    const legacySignature = createHmac('sha256', secret).update(`msg_1.${ts}.${body}`).digest('base64');
+    const headers = { id: 'msg_1', timestamp: ts, signature: `v1,${legacySignature}` };
+    expect(await verifyStandardWebhook(secret, headers, body)).toBe(false);
+    expect(await verifyStandardWebhook(secret, headers, body, Date.now(), true)).toBe(true);
+    expect(await verifyStandardWebhook(secret, { ...headers, signature: `v2,${legacySignature}` }, body, Date.now(), true)).toBe(false);
   });
 });
 
@@ -165,78 +205,56 @@ describe('Razorpay webhooks', () => {
     expect(await verifyRazorpaySignature(secret, null, body)).toBe(false);
   });
 
-  const captured = (extra: Record<string, any> = {}, payment: Record<string, any> = {}) => ({
-    event: 'payment.captured',
-    created_at: 1761500000,
-    payload: {
-      payment: {
-        entity: {
-          id: 'pay_Abc123XYZ', amount: 49900, currency: 'INR', status: 'captured', created_at: 1761499990,
-          email: 'Jane@Acme.com', customer_id: 'cust_1', notes: [], ...payment,
-        },
-      },
-      ...extra,
-    },
+  const payment = (extra: Record<string, unknown> = {}) => ({
+    id: 'pay_Abc123XYZ', amount: 49900, currency: 'INR', status: 'captured', created_at: 1761499990,
+    email: 'Jane@Acme.com', customer_id: 'cust_1', notes: [], ...extra,
+  });
+  const captured = (pay: Record<string, unknown> = {}, rest: Record<string, unknown> = {}) => ({
+    event: 'payment.captured', created_at: 1761500000, payload: { payment: { entity: payment(pay) }, ...rest },
   });
 
-  it('reads a captured payment in paise, with visitor ids from order notes', () => {
-    const e = parseRazorpayEvent(
-      captured({ order: { entity: { id: 'order_1', notes: { ml_visitor_id: 'v1', ml_session_id: 's1' } } } }),
-      'INR',
-    );
+  it('reads a captured payment in its own currency, namespaced so it cannot collide with Dodo ids', () => {
+    const e = parseRazorpayEvent(captured({}, { order: { entity: { id: 'order_1', notes: { ml_visitor_id: 'visitor-1', ml_session_id: 'session-1' } } } }));
     expect(e).toMatchObject({
       type: 'payment',
-      payment: { id: 'pay_Abc123XYZ', provider: 'razorpay', amount: 49900, currency: 'INR', ts: 1761499990000,
-                 visitorId: 'v1', sessionId: 's1', email: 'jane@acme.com', customerId: 'cust_1' },
+      payment: { id: 'razorpay:pay_Abc123XYZ', provider: 'razorpay', amount: 49900, currency: 'INR', ts: 1761499990000,
+                 visitorId: 'visitor-1', sessionId: 'session-1', email: 'jane@acme.com', customerId: 'cust_1', checkoutId: 'order_1' },
     });
   });
 
-  it('lets payment notes win and drops the placeholder email', () => {
-    const e = parseRazorpayEvent(
-      captured({ order: { entity: { notes: { ml_visitor_id: 'from-order' } } } }, { email: 'void@razorpay.com', notes: { ml_visitor_id: 'from-pay' } }),
-      'INR',
-    );
-    expect(e?.type === 'payment' && e.payment).toMatchObject({ visitorId: 'from-pay', email: null });
-  });
-
-  it('uses the settled INR amount for international payments', () => {
-    const e = parseRazorpayEvent(captured({}, { amount: 600, currency: 'USD', base_amount: 49900, base_currency: 'INR' }), 'INR');
-    expect(e?.type === 'payment' && e.payment).toMatchObject({ amount: 49900, currency: 'INR' });
+  it('passes foreign currencies through for conversion, lets payment notes win and drops placeholder emails', () => {
+    const e = parseRazorpayEvent(captured(
+      { amount: 600, currency: 'usd', email: 'void@razorpay.com', notes: { ml_visitor_id: 'from-payment' } },
+      { order: { entity: { notes: { ml_visitor_id: 'from-order' } } } },
+    ));
+    expect(e?.type === 'payment' && e.payment).toMatchObject({ amount: 600, currency: 'USD', visitorId: 'from-payment', email: null });
   });
 
   it('reads payment links and subscriptions, with ids for filtering', () => {
-    const link = parseRazorpayEvent(
-      { event: 'payment_link.paid', payload: { payment: captured().payload.payment,
-        payment_link: { entity: { id: 'plink_9', notes: { ml_visitor_id: 'v9' }, customer: { name: 'Jane' } } } } },
-      'INR',
-    );
-    expect(link).toMatchObject({ filterIds: ['plink_9'], payment: { visitorId: 'v9', name: 'Jane' } });
-    const sub = parseRazorpayEvent(
-      { event: 'subscription.charged', payload: { payment: captured().payload.payment,
-        subscription: { entity: { id: 'sub_7', plan_id: 'plan_3', customer_id: 'cust_2' } } } },
-      'INR',
-    );
-    expect(sub).toMatchObject({ filterIds: ['plan_3'], payment: { subscriptionId: 'sub_7', customerId: 'cust_1' } });
+    const link = parseRazorpayEvent({ event: 'payment_link.paid', payload: {
+      payment: { entity: payment() },
+      payment_link: { entity: { id: 'plink_9', notes: { ml_visitor_id: 'visitor-9', ml_site_id: 'site1' }, customer: { name: 'Jane' } } },
+    } });
+    expect(link).toMatchObject({ filterIds: ['plink_9'], siteTag: 'site1', payment: { visitorId: 'visitor-9', name: 'Jane', checkoutId: 'plink_9' } });
+    const sub = parseRazorpayEvent({ event: 'subscription.charged', payload: {
+      payment: { entity: payment() }, subscription: { entity: { id: 'sub_7', plan_id: 'plan_3' } },
+    } });
+    expect(sub).toMatchObject({ filterIds: ['plan_3'], payment: { subscriptionId: 'sub_7' } });
   });
 
   it('reads refunds and ignores events that move no money', () => {
-    expect(
-      parseRazorpayEvent({ event: 'refund.processed', payload: { refund: { entity: { id: 'rfnd_1', payment_id: 'pay_1', amount: 100, currency: 'INR', created_at: 1 } } } }, 'INR'),
-    ).toEqual({ type: 'refund', refundId: 'rfnd_1', paymentId: 'pay_1', amount: 100, currency: 'INR', ts: 1000 });
-    expect(parseRazorpayEvent({ event: 'payment.failed', payload: captured().payload }, 'INR')).toBeNull();
-    expect(parseRazorpayEvent(captured({}, { status: 'authorized' }), 'INR')).toBeNull();
+    expect(parseRazorpayEvent({ event: 'refund.processed', payload: { refund: { entity: { id: 'rfnd_1', payment_id: 'pay_1', amount: 100, currency: 'INR', created_at: 1 } } } }))
+      .toEqual({ type: 'refund', id: 'razorpay:rfnd_1', paymentId: 'razorpay:pay_1', amount: 100, currency: 'INR', ts: 1000 });
+    expect(parseRazorpayEvent({ event: 'payment.failed', payload: captured().payload })).toBeNull();
+    expect(parseRazorpayEvent(captured({ status: 'authorized' }))).toBeNull();
+    expect(parseRazorpayEvent(captured({ amount: 0 }))).toBeNull();
+    expect(parseRazorpayEvent(null)).toBeNull();
   });
 
-  it('filters payments by site tag or link/plan ids', () => {
-    const e = parseRazorpayEvent(
-      { event: 'payment_link.paid', payload: { payment: captured().payload.payment, payment_link: { entity: { id: 'plink_9' } } } },
-      'INR',
-    );
-    if (e?.type !== 'payment') throw new Error('expected payment');
-    expect(razorpayAccepts({ id: 'site1', razorpay_filter_ids: null }, e)).toBe(true);
-    expect(razorpayAccepts({ id: 'site1', razorpay_filter_ids: 'plink_9,plan_3' }, e)).toBe(true);
-    expect(razorpayAccepts({ id: 'site1', razorpay_filter_ids: 'plink_other' }, e)).toBe(false);
-    expect(razorpayAccepts({ id: 'site1', razorpay_filter_ids: 'plink_other' }, { ...e, siteTag: 'site1' })).toBe(true);
-    expect(razorpayAccepts({ id: 'site1', razorpay_filter_ids: null }, { ...e, siteTag: 'site2' })).toBe(false);
+  it('filters by payment link or plan when the site lists any', () => {
+    expect(razorpayFilteredOut({ razorpay_filter_ids: null }, ['plink_9'])).toBe(false);
+    expect(razorpayFilteredOut({ razorpay_filter_ids: 'plink_9,plan_3' }, ['plink_9'])).toBe(false);
+    expect(razorpayFilteredOut({ razorpay_filter_ids: 'plink_other' }, ['plink_9'])).toBe(true);
+    expect(razorpayFilteredOut({ razorpay_filter_ids: 'plink_other' }, [])).toBe(true);
   });
 });

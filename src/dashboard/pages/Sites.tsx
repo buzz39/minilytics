@@ -1,13 +1,18 @@
 import { useEffect, useState } from 'react';
 import { navigate, useMe } from '../App';
+import { ConnectAI } from '../components/ConnectAI';
 import { Favicon } from '../components/Icons';
 import { Logo } from '../components/Logo';
 import { Modal } from '../components/Modal';
+import { NotificationsModal } from '../components/NotificationsModal';
+import { Dropdown } from '../components/Toolbar';
+import { CurrencySelect, TimezoneSelect } from '../components/SiteFields';
 import { Area, Bar, ComposedChart, ResponsiveContainer, YAxis } from 'recharts';
 import { currencyDecimals } from '../../shared/currency';
 import { api, type Site, type SiteSpark } from '../lib/api';
 import { fmtMoney, fmtNumber } from '../lib/format';
 import { usePref } from '../lib/prefs';
+import { setTheme, useTheme } from '../lib/theme';
 import { useApi } from '../lib/useApi';
 
 const PERIODS = [
@@ -17,15 +22,20 @@ const PERIODS = [
   { value: '90d', label: '90d' },
 ];
 const AUTO_REFRESH_MS = 60_000;
+const MENU_ITEM = 'flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs text-zinc-700 transition-colors hover:bg-zinc-100';
 
 export function Sites() {
   const { me } = useMe();
   const [adding, setAdding] = useState(false);
+  const [connecting, setConnecting] = useState(false);
+  const [notifying, setNotifying] = useState(false);
+  const dark = useTheme() === 'dark';
   const [period, setPeriod] = usePref('ml_sites_period', '30d');
   const [reloadKey, setReloadKey] = useState(0);
-  const { data: sites, loading: loadingSites } = useApi<Site[]>('/api/sites', reloadKey);
-  const { data: sparks, loading: loadingSparks } = useApi<SiteSpark[]>(`/api/sites-overview?period=${period}`, reloadKey);
+  const { data: sites, loading: loadingSites, error: sitesError } = useApi<Site[]>('/api/sites', reloadKey);
+  const { data: sparks, loading: loadingSparks, error: sparksError } = useApi<SiteSpark[]>(`/api/sites-overview?period=${period}`, reloadKey);
   const loading = loadingSites || loadingSparks;
+  const loadError = sitesError ? `Couldn't load your websites: ${sitesError}` : sparksError ? `Couldn't load the latest numbers: ${sparksError}` : null;
 
   useEffect(() => {
     if (sites && !sites.length) setAdding(true);
@@ -49,18 +59,57 @@ export function Sites() {
       <div className="flex items-center justify-between">
         <Logo />
         <div className="flex items-center gap-2">
-          {me.hosted && me.user && (
-            <button className="hidden items-center gap-2 rounded-xl px-2 py-1 text-sm text-stone-600 hover:bg-stone-100 sm:flex" onClick={() => navigate('/billing')} title="Plan & billing">
-              {me.user.avatar ? <img src={me.user.avatar} alt="" className="h-7 w-7 rounded-full" referrerPolicy="no-referrer" /> : null}
-              {me.user.email}
-            </button>
-          )}
-          <button className="btn" onClick={logout}>
-            Log out
+          <button className="btn max-sm:hidden" onClick={() => setConnecting(true)} title="Ask Claude, ChatGPT or Cursor about your analytics">
+            ✦ Connect AI
           </button>
           <button className="btn-dark" onClick={() => setAdding(true)}>
-            + Add website
+            + Add<span className="max-sm:hidden"> website</span>
           </button>
+          {/* Everything else in one menu, so the header stays one row on a phone. */}
+          <Dropdown
+            align="right"
+            className="self-stretch"
+            button={
+              <button className="btn h-full w-9 px-0 text-zinc-600" aria-label="Menu" title="Menu">
+                {me.hosted && me.user?.avatar ? (
+                  <img src={me.user.avatar} alt="" className="h-6 w-6 rounded-full" referrerPolicy="no-referrer" />
+                ) : (
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+                    <path d="M4 7h16M4 12h16M4 17h16" />
+                  </svg>
+                )}
+              </button>
+            }
+          >
+            {(close) => (
+              <>
+                {me.hosted && me.user && (
+                  <>
+                    <button className={MENU_ITEM} onClick={() => (close(), navigate('/billing'))}>
+                      <span className="min-w-0">
+                        <span className="block truncate font-medium text-zinc-900">{me.user.email}</span>
+                        <span className="block text-zinc-500">Plan & billing</span>
+                      </span>
+                    </button>
+                    <div className="my-1 border-t border-zinc-100" />
+                  </>
+                )}
+                <button className={MENU_ITEM} onClick={() => (close(), setNotifying(true))}>
+                  🔔 Notifications
+                </button>
+                <button className={`${MENU_ITEM} sm:hidden`} onClick={() => (close(), setConnecting(true))}>
+                  ✦ Connect AI
+                </button>
+                <button className={MENU_ITEM} onClick={() => setTheme(dark ? 'light' : 'dark')} aria-label={dark ? 'Switch to light mode' : 'Switch to dark mode'}>
+                  {dark ? '☀️ Light mode' : '🌙 Dark mode'}
+                </button>
+                <div className="my-1 border-t border-zinc-100" />
+                <button className={MENU_ITEM} onClick={logout}>
+                  ↪ Log out
+                </button>
+              </>
+            )}
+          </Dropdown>
         </div>
       </div>
 
@@ -74,8 +123,8 @@ export function Sites() {
               </button>
             ))}
           </div>
-          <button className="btn h-10 w-10 px-0" onClick={() => setReloadKey((k) => k + 1)} aria-label="Refresh" title="Refresh">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className={loading ? 'animate-spin' : ''}>
+          <button className="btn h-9 w-9 px-0 text-zinc-600" onClick={() => setReloadKey((k) => k + 1)} aria-label="Refresh" title="Refresh">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className={loading ? 'animate-spin' : ''}>
               <path d="M21 12a9 9 0 1 1-3-6.7L21 8" />
               <path d="M21 3v5h-5" />
             </svg>
@@ -83,15 +132,21 @@ export function Sites() {
         </div>
       </div>
 
+      {loadError && (
+        <p role="alert" className="mt-5 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">
+          {loadError}
+        </p>
+      )}
+
       <div className="mt-5 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
         {sites && sites.length > 1 && <AllSitesCard sites={sites} sparks={sparks} />}
         {sites?.map((s) => {
           const spark = bySite.get(s.id);
           return (
-            <button key={s.id} onClick={() => navigate(`/site/${s.id}`)} className="card p-5 text-left transition hover:-translate-y-0.5 hover:shadow-md">
+            <button key={s.id} onClick={() => navigate(`/site/${s.id}`)} className="card p-5 text-left border border-zinc-200/80 shadow-sm transition hover:border-zinc-300 hover:shadow-md">
               <div className="flex items-center gap-3">
-                <Favicon domain={s.domain} size={24} />
-                <div className="min-w-0 flex-1 truncate font-semibold">{s.name}</div>
+                <Favicon domain={s.domain} size={22} />
+                <div className="min-w-0 flex-1 truncate text-sm font-semibold text-zinc-900">{s.name}</div>
                 {!!spark?.online && <Online n={spark.online} />}
               </div>
               <Sparkline series={spark?.series} />
@@ -100,10 +155,12 @@ export function Sites() {
           );
         })}
         {sites && !sites.length && (
-          <div className="card col-span-full p-10 text-center text-stone-500">No websites yet. Add your first one to get a tracking snippet.</div>
+          <div className="card col-span-full p-10 text-center text-zinc-400">No websites yet. Add your first one to get a tracking snippet.</div>
         )}
       </div>
       <AddSite open={adding} onClose={() => setAdding(false)} />
+      <ConnectAI open={connecting} onClose={() => setConnecting(false)} />
+      <NotificationsModal open={notifying} onClose={() => setNotifying(false)} sites={sites ?? []} />
     </div>
   );
 }
@@ -126,7 +183,7 @@ function AllSitesCard({ sites, sparks }: { sites: Site[]; sparks: SiteSpark[] | 
       <div className="flex items-center gap-3">
         <div className="flex -space-x-2">
           {sites.slice(0, 3).map((s) => (
-            <span key={s.id} className="rounded-md ring-2 ring-white">
+            <span key={s.id} className="rounded-md ring-2 ring-surface">
               <Favicon domain={s.domain} size={20} />
             </span>
           ))}
@@ -150,21 +207,21 @@ function Online({ n }: { n: number }) {
 }
 
 function Sparkline({ series }: { series?: { visitors: number; revenue: number }[] }) {
-  if (!series) return <div className="mt-4 h-20 animate-pulse rounded-lg bg-stone-100" />;
+  if (!series) return <div className="mt-4 h-20 animate-pulse rounded-lg bg-zinc-100" />;
   return (
     <div className="mt-4 h-20">
       <ResponsiveContainer width="100%" height="100%">
         <ComposedChart data={series} margin={{ top: 4, right: 0, bottom: 0, left: 0 }}>
           <defs>
             <linearGradient id="spark-fill" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="#8dbdf0" stopOpacity={0.35} />
-              <stop offset="100%" stopColor="#8dbdf0" stopOpacity={0} />
+              <stop offset="0%" stopColor="#6366f1" stopOpacity={0.25} />
+              <stop offset="100%" stopColor="#6366f1" stopOpacity={0} />
             </linearGradient>
           </defs>
           <YAxis yAxisId="v" hide domain={[0, 'dataMax']} />
           <YAxis yAxisId="r" hide domain={[0, 'dataMax']} />
-          <Bar yAxisId="r" dataKey="revenue" fill="#e07b5f" radius={[2, 2, 0, 0]} maxBarSize={6} isAnimationActive={false} />
-          <Area yAxisId="v" type="monotone" dataKey="visitors" stroke="#8dbdf0" strokeWidth={2} fill="url(#spark-fill)" isAnimationActive={false} />
+          <Bar yAxisId="r" dataKey="revenue" fill="#10b981" radius={[2, 2, 0, 0]} maxBarSize={6} isAnimationActive={false} />
+          <Area yAxisId="v" type="monotone" dataKey="visitors" stroke="#6366f1" strokeWidth={2} fill="url(#spark-fill)" isAnimationActive={false} />
         </ComposedChart>
       </ResponsiveContainer>
     </div>
@@ -184,8 +241,6 @@ function Totals({ visitors, revenue }: { visitors?: number; revenue?: { currency
     </div>
   );
 }
-
-const CURRENCIES = ['USD', 'EUR', 'GBP', 'INR', 'CAD', 'AUD', 'SGD', 'JPY', 'BRL'];
 
 function AddSite({ open, onClose }: { open: boolean; onClose: () => void }) {
   const [domain, setDomain] = useState('');
@@ -220,15 +275,11 @@ function AddSite({ open, onClose }: { open: boolean; onClose: () => void }) {
         <div className="grid grid-cols-2 gap-3">
           <div>
             <label className="label">Timezone</label>
-            <input className="input" value={timezone} onChange={(e) => setTimezone(e.target.value)} />
+            <TimezoneSelect value={timezone} onChange={setTimezone} />
           </div>
           <div>
             <label className="label">Revenue currency</label>
-            <select className="input" value={currency} onChange={(e) => setCurrency(e.target.value)}>
-              {CURRENCIES.map((c) => (
-                <option key={c}>{c}</option>
-              ))}
-            </select>
+            <CurrencySelect value={currency} onChange={setCurrency} />
           </div>
         </div>
         {error && <p className="text-sm text-red-600">{error}</p>}
